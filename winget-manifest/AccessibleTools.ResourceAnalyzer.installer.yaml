@@ -1,18 +1,18 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: AccessibleTools.ResourceAnalyzer
-PackageVersion: 2.0.4
+PackageVersion: 2.0.5
 InstallerType: inno
 InstallModes:
   - interactive
   - silent
   - silentWithProgress
 Scope: user
-ReleaseDate: 2026-11-21
+ReleaseDate: 2026-12-30
 AppsAndFeaturesEntries:
   - ProductCode: '{E7A23C84-4845-4DC3-8DC2-A7210FD2A882}_is1'
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/AccessibleTools/Resource-Analyzer-for-Windows/releases/download/v2.0.4/ResourceAnalyzer_Setup_v2.0.4.exe
-    InstallerSha256: 57AAA52AA85F3A68F5CCC183DAD7FDA0DA91EC0C713F34A18A282ABF6938C57B
+    InstallerUrl: https://github.com/AccessibleTools/Resource-Analyzer-for-Windows/releases/download/v2.0.5/ResourceAnalyzer_Setup_v2.0.5.exe
+    InstallerSha256: 65037F0F1F497E500780DE55015FB5444B9DB05828E74E1EEB9E283932AEC56E
 ManifestType: installer
 ManifestVersion: 1.28.0

@@ -283,26 +283,48 @@ namespace ResourceAnalyzer.Services
             }
         }
 
+        internal static bool IsTrustedDownloadUri(Uri? uri)
+        {
+            if (uri == null || !uri.IsAbsoluteUri || uri.Scheme != Uri.UriSchemeHttps)
+                return false;
+
+            string host = uri.Host;
+            return host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetSafeInstallerFileName(Uri uri, string fallbackName)
+        {
+            string rawFileName = Path.GetFileName(uri.LocalPath);
+            if (!string.IsNullOrWhiteSpace(rawFileName) &&
+                !rawFileName.Contains("..") &&
+                rawFileName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+                rawFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return rawFileName;
+            }
+            return fallbackName;
+        }
+
         public async Task<string?> DownloadInstallerAsync(string downloadUrl, string? expectedSha256 = null, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(downloadUrl)) return null;
 
-            // Restrict downloads strictly to HTTPS endpoints
-            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+            // Restrict downloads strictly to trusted HTTPS GitHub endpoints
+            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) || !IsTrustedDownloadUri(uri))
             {
                 return null;
             }
 
+            string? stagingDir = null;
             string? tempFilePath = null;
             try
             {
-                string tempDir = Path.GetTempPath();
-                string rawFileName = Path.GetFileName(uri.LocalPath);
-                string fileName = (!string.IsNullOrWhiteSpace(rawFileName) && rawFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    ? rawFileName
-                    : "ResourceAnalyzer_Update.exe";
-
-                tempFilePath = Path.Combine(tempDir, fileName);
+                string fileName = GetSafeInstallerFileName(uri, "ResourceAnalyzer_Update.exe");
+                stagingDir = Path.Combine(Path.GetTempPath(), "ResourceAnalyzer_Updates", Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stagingDir);
+                tempFilePath = Path.Combine(stagingDir, fileName);
 
                 // Initial connection timeout (60s to establish server handshake and receive response headers)
                 using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -312,9 +334,16 @@ namespace ResourceAnalyzer.Services
                 {
                     response.EnsureSuccessStatusCode();
 
+                    // Verify final URI after any redirects did not downgrade to HTTP or leave trusted hosts
+                    if (response.RequestMessage?.RequestUri != null && !IsTrustedDownloadUri(response.RequestMessage.RequestUri))
+                    {
+                        Debug.WriteLine("Update download redirected to an untrusted host and was aborted.");
+                        return null;
+                    }
+
                     long? totalBytes = response.Content.Headers.ContentLength;
                     using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-                    using var fileStream = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
+                    using var fileStream = new FileStream(tempFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, true);
 
                     byte[] buffer = new byte[8192];
                     long totalRead = 0;
@@ -338,7 +367,7 @@ namespace ResourceAnalyzer.Services
                 {
                     if (!VerifyFileHash(tempFilePath, expectedSha256))
                     {
-                        try { File.Delete(tempFilePath); } catch { }
+                        try { if (stagingDir != null && Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
                         throw new System.Security.SecurityException("Downloaded installer failed SHA-256 checksum verification and was deleted for security.");
                     }
                 }
@@ -351,10 +380,12 @@ namespace ResourceAnalyzer.Services
             }
             catch (Exception ex)
             {
-                if (!string.IsNullOrEmpty(tempFilePath) && File.Exists(tempFilePath))
+                try
                 {
-                    try { File.Delete(tempFilePath); } catch { }
+                    if (!string.IsNullOrEmpty(stagingDir) && Directory.Exists(stagingDir))
+                        Directory.Delete(stagingDir, true);
                 }
+                catch { }
                 Debug.WriteLine($"Failed to download installer: {ex.Message}");
                 return null;
             }
@@ -402,6 +433,15 @@ namespace ResourceAnalyzer.Services
                         catch
                         {
                             // File may be locked by an active installer or another process; safely ignore
+                        }
+                    }
+
+                    string updatesRoot = Path.Combine(tempDir, "ResourceAnalyzer_Updates");
+                    if (Directory.Exists(updatesRoot))
+                    {
+                        foreach (var dir in Directory.GetDirectories(updatesRoot))
+                        {
+                            try { Directory.Delete(dir, true); } catch { }
                         }
                     }
                 }

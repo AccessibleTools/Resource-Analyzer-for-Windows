@@ -345,6 +345,16 @@ namespace ResourceAnalyzer
             }
         }
 
+        internal static IEnumerable<ProcessItem> FilterActionableProcesses(IEnumerable<ProcessItem> list)
+        {
+            // Exclude PID 0 (System Idle Process) and PID 4 (System Kernel) - these are not actionable applications
+            return list.Where(p =>
+                p.Pid > 4 &&
+                !p.Name.Equals("Idle", StringComparison.OrdinalIgnoreCase) &&
+                !p.Name.Equals("System Idle Process", StringComparison.OrdinalIgnoreCase) &&
+                !p.Name.Equals("System", StringComparison.OrdinalIgnoreCase));
+        }
+
         private void CheckResourceAlerts(List<ProcessItem> list)
         {
             var s = _settingsService.CurrentSettings;
@@ -359,12 +369,7 @@ namespace ResourceAnalyzer
             double cpuLimitPercent = s.HighCpuLimitPercent;
             var now = DateTime.UtcNow;
 
-            // Exclude PID 0 (System Idle Process) and PID 4 (System Kernel) - these are not actionable applications
-            var actionableProcesses = list.Where(p =>
-                p.Pid > 4 &&
-                !p.Name.Equals("Idle", StringComparison.OrdinalIgnoreCase) &&
-                !p.Name.Equals("System Idle Process", StringComparison.OrdinalIgnoreCase) &&
-                !p.Name.Equals("System", StringComparison.OrdinalIgnoreCase));
+            var actionableProcesses = FilterActionableProcesses(list);
 
             // Group by process name so that multi-instance applications (like Chrome, Edge, etc.)
             // have their combined total resource usage evaluated against the limit.
@@ -918,7 +923,8 @@ namespace ResourceAnalyzer
                         string? path = proc.MainModule?.FileName;
                         if (!string.IsNullOrEmpty(path) && File.Exists(path))
                         {
-                            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+                            string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                            Process.Start(new ProcessStartInfo(explorerPath, $"/select,\"{path}\"") { UseShellExecute = true });
                             _speechService.Speak($"Opened file location for {item.DisplayName}.", interrupt: true);
                             return;
                         }

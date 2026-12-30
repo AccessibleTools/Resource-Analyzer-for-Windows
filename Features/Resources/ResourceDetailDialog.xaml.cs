@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using ResourceAnalyzer.Helpers;
 using ResourceAnalyzer.Services;
@@ -49,7 +50,8 @@ namespace ResourceAnalyzer.Views
             IHardwareDetailService? hardwareDetailService = null,
             IScreenReaderService? speechService = null,
             string? resourceId = null,
-            int refreshIntervalSeconds = 0)
+            int refreshIntervalSeconds = 0,
+            bool skipInitialLoadFetch = false)
         {
             InitializeComponent();
             _fullDetailsText = details;
@@ -57,8 +59,8 @@ namespace ResourceAnalyzer.Views
             _speechService = speechService;
             _resourceId = resourceId;
 
-            Title = $"{title} Technical Specifications";
-            txtTitle.Text = $"{title} Technical Specifications";
+            Title = $"{title} Details";
+            txtTitle.Text = $"{title} Details";
 
             lstDetails.ItemsSource = _detailItems;
             PopulateDetails(details);
@@ -97,13 +99,17 @@ namespace ResourceAnalyzer.Views
             Closed += (s, e) => _liveTimer?.Stop();
             Loaded += async (s, e) =>
             {
-                lstDetails.Focus();
-                if (_hardwareDetailService != null && !string.IsNullOrEmpty(_resourceId))
+                FocusSelectedDetailItem();
+                if (!skipInitialLoadFetch && _hardwareDetailService != null && !string.IsNullOrEmpty(_resourceId))
                 {
                     try
                     {
                         string fresh = await _hardwareDetailService.GetHardwareDetailsAsync(_resourceId);
                         UpdateDetailsInPlace(fresh);
+                        if (lstDetails.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ListBoxItem)
+                        {
+                            FocusSelectedDetailItem();
+                        }
                     }
                     catch { }
                 }
@@ -116,6 +122,41 @@ namespace ResourceAnalyzer.Views
                     Close();
                 }
             };
+        }
+
+        private void FocusSelectedDetailItem()
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                if (_detailItems.Count == 0)
+                {
+                    lstDetails.Focus();
+                    Keyboard.Focus(lstDetails);
+                    return;
+                }
+
+                if (lstDetails.SelectedIndex < 0)
+                {
+                    lstDetails.SelectedIndex = 0;
+                }
+
+                lstDetails.ScrollIntoView(lstDetails.SelectedItem);
+                lstDetails.UpdateLayout();
+
+                var container = (lstDetails.ItemContainerGenerator.ContainerFromItem(lstDetails.SelectedItem)
+                    ?? lstDetails.ItemContainerGenerator.ContainerFromIndex(lstDetails.SelectedIndex)) as ListBoxItem;
+
+                if (container != null)
+                {
+                    container.Focus();
+                    Keyboard.Focus(container);
+                }
+                else
+                {
+                    lstDetails.Focus();
+                    Keyboard.Focus(lstDetails);
+                }
+            }));
         }
 
         private void PopulateDetails(string details)

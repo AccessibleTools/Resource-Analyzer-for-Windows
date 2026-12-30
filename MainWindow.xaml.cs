@@ -118,8 +118,15 @@ namespace ResourceAnalyzer
             UpdateService.CleanupTempInstallers();
             _ = Task.Delay(3000).ContinueWith(_ => UpdateService.CleanupTempInstallers(), TaskScheduler.Default);
 
-            // Prewarm today's data usage cache in background for instant hotkey response (deferred by 2.0s)
-            _ = Task.Delay(2000).ContinueWith(_ => _ = UpdateTodayDataUsageCacheAsync(), TaskScheduler.Default);
+            // Prewarm Data Usage today summary + app list and CPU/RAM caches in background after startup
+            _ = Task.Delay(500).ContinueWith(_ =>
+                Task.WhenAll(
+                    UpdateTodayDataUsageCacheAsync(),
+                    PrewarmDataUsageListAsync()),
+                TaskScheduler.Default);
+
+            // Prewarm CPU & RAM hardware caches + perf counters in background immediately after UI startup (200ms)
+            _ = Task.Delay(200).ContinueWith(_ => _ = _hardwareDetailService.PrewarmHardwareCachesAsync(), TaskScheduler.Default);
 
             // Check for daily updates quietly in background (deferred by 4.0s)
             _ = Task.Delay(4000).ContinueWith(_ => CheckForDailyUpdatesInBackground(), TaskScheduler.Default);
@@ -985,7 +992,7 @@ namespace ResourceAnalyzer
             }
             else if (tabDataUsage.IsSelected)
             {
-                await RefreshDataUsageAsync();
+                await RefreshDataUsageAsync(announce: false, useCacheIfFresh: true);
             }
 
             else if (tabNetworkPorts.IsSelected)

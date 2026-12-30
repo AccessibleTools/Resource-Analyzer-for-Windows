@@ -348,7 +348,8 @@ namespace ResourceAnalyzer
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{item.ProcessPath}\"") { UseShellExecute = true });
+                    string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                    Process.Start(new ProcessStartInfo(explorerPath, $"/select,\"{item.ProcessPath}\"") { UseShellExecute = true });
                 }
                 catch { }
             }

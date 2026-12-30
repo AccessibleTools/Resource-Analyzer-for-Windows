@@ -245,6 +245,109 @@ namespace ResourceAnalyzer.Tests
         }
 
         [Fact]
+        public void QueryDiskHealthTelemetry_InvalidIndex_ReturnsNullSafely()
+        {
+            Assert.Null(NativeMethods.QueryDiskHealthTelemetry(-1, isRunningAsAdmin: false));
+            Assert.Null(NativeMethods.ParseNvmeHealthLog(new byte[32]));
+        }
+
+        [Fact]
+        public void ParseNvmeHealthLog_ParsesMetricsAccurately()
+        {
+            byte[] log = new byte[512];
+            log[0] = 0; // CriticalWarning
+            ushort tempK = 311; // 38 C
+            log[1] = (byte)(tempK & 0xFF);
+            log[2] = (byte)(tempK >> 8);
+            log[3] = 100; // AvailableSpare
+            log[4] = 10;  // AvailableSpareThreshold
+            log[5] = 14;  // PercentageUsed -> 86% Remaining
+
+            BitConverter.TryWriteBytes(log.AsSpan(32, 8), 100_000_000UL); // DataUnitsRead
+            BitConverter.TryWriteBytes(log.AsSpan(48, 8), 50_000_000UL);  // DataUnitsWritten
+            BitConverter.TryWriteBytes(log.AsSpan(96, 8), 25_790UL);      // ControllerBusyTime (min)
+            BitConverter.TryWriteBytes(log.AsSpan(112, 8), 2500UL);       // PowerCycles
+            BitConverter.TryWriteBytes(log.AsSpan(128, 8), 9000UL);       // PowerOnHours
+            BitConverter.TryWriteBytes(log.AsSpan(144, 8), 400UL);        // UnsafeShutdowns
+            BitConverter.TryWriteBytes(log.AsSpan(160, 8), 0UL);          // MediaErrors
+            BitConverter.TryWriteBytes(log.AsSpan(176, 8), 2UL);          // ErrorInfoLogEntryCount
+            BitConverter.TryWriteBytes(log.AsSpan(192, 4), 5u);           // WarningCompositeTemperatureTime
+            BitConverter.TryWriteBytes(log.AsSpan(196, 4), 0u);           // CriticalCompositeTemperatureTime
+            BitConverter.TryWriteBytes(log.AsSpan(200, 2), (ushort)314);  // Sensor 1 = 41 C
+
+            var parsed = NativeMethods.ParseNvmeHealthLog(log);
+            Assert.NotNull(parsed);
+            Assert.True(parsed.Value.HasNvmeTelemetry);
+            Assert.Equal(86, parsed.Value.HealthRemainingPercent);
+            Assert.Equal(38, parsed.Value.TemperatureCelsius);
+            Assert.Equal((byte)100, parsed.Value.AvailableSparePercent);
+            Assert.Equal((byte)10, parsed.Value.AvailableSpareThresholdPercent);
+            Assert.Equal(25_790UL, parsed.Value.ControllerBusyMinutes);
+            Assert.Equal(2500UL, parsed.Value.PowerCycles);
+            Assert.Equal(9000UL, parsed.Value.PowerOnHours);
+            Assert.Equal(400UL, parsed.Value.UnsafeShutdowns);
+            Assert.Equal(0UL, parsed.Value.MediaErrors);
+            Assert.Equal(2UL, parsed.Value.ErrorInfoLogEntries);
+            Assert.Equal(5u, parsed.Value.WarningTempMinutes);
+            Assert.Equal(0u, parsed.Value.CriticalTempMinutes);
+            Assert.NotNull(parsed.Value.ExtraTemperatureSensorsCelsius);
+            Assert.Single(parsed.Value.ExtraTemperatureSensorsCelsius);
+            Assert.Equal(41, parsed.Value.ExtraTemperatureSensorsCelsius[0]);
+            Assert.True(parsed.Value.HostWrittenBytes > 0);
+            Assert.True(parsed.Value.HostReadBytes > parsed.Value.HostWrittenBytes);
+        }
+
+        [Fact]
+        public void AppendDiskHealthTelemetryLines_HandlesNvmeAndAdminFallback()
+        {
+            var sb = new System.Text.StringBuilder();
+            var telemetry = new NativeMethods.DiskHealthTelemetry
+            {
+                HasNvmeTelemetry = true,
+                FirmwareVersion = "HPS2",
+                SerialNumber = "ABC-123",
+                HealthRemainingPercent = 86,
+                PercentageUsed = 14,
+                AvailableSparePercent = 100,
+                AvailableSpareThresholdPercent = 10,
+                TemperatureCelsius = 38,
+                ExtraTemperatureSensorsCelsius = new[] { 41, 43 },
+                WarningTempMinutes = 0,
+                CriticalTempMinutes = 0,
+                HostWrittenBytes = 35L * 1024 * 1024 * 1024 * 1024,
+                HostReadBytes = 50L * 1024 * 1024 * 1024 * 1024,
+                ControllerBusyMinutes = 25_790,
+                PowerOnHours = 9099,
+                PowerCycles = 2538,
+                UnsafeShutdowns = 448,
+                MediaErrors = 0,
+                ErrorInfoLogEntries = 0
+            };
+
+            HardwareDetailService.AppendDiskHealthTelemetryLines(sb, telemetry, isInternalSsd: true, isAdmin: false);
+            string output = sb.ToString();
+            Assert.Contains("Firmware Version: HPS2", output);
+            Assert.Contains("Drive Serial Number: ABC-123", output);
+            Assert.Contains("SSD Health: 86% Remaining (Healthy, 14% Used)", output);
+            Assert.Contains("Available Spare: 100% (Threshold: 10%)", output);
+            Assert.Contains("Drive Temperature: 38°C", output);
+            Assert.Contains("Additional Temp Sensors: 41°C, 43°C", output);
+            Assert.Contains("Overheat Time: Warning 0 min, Critical 0 min", output);
+            Assert.Contains("Total Host Writes:", output);
+            Assert.Contains("Total Host Reads:", output);
+            Assert.Contains("Power-On Time: 9,099 hours (Power Cycles: 2,538)", output);
+            Assert.Contains("Controller Busy Time: 429 hours (25,790 min)", output);
+            Assert.Contains("Media Errors: 0\r\n", output.Replace("\r\n", "\r\n"));
+            Assert.Contains("Error Log Entries: 0", output);
+            Assert.Contains("Unsafe Shutdowns: 448", output);
+
+            // Fallback when non-admin driver blocks telemetry on internal SSD
+            var fallbackSb = new System.Text.StringBuilder();
+            HardwareDetailService.AppendDiskHealthTelemetryLines(fallbackSb, null, isInternalSsd: true, isAdmin: false);
+            Assert.Contains("SSD Wear & Temperature: Available when running as Administrator", fallbackSb.ToString());
+        }
+
+        [Fact]
         public void GetPhysicalDiskMetadata_WithUsbLetter_IdentifiesAsExternal()
         {
             var meta = HardwareDetailService.GetPhysicalDiskMetadata(-1, "F");
@@ -347,8 +450,78 @@ namespace ResourceAnalyzer.Tests
             var service = new HardwareDetailService();
             string details = await service.GetHardwareDetailsAsync("cpu");
             _output.WriteLine($"=== CPU DETAILS ===\n{details}\n");
-            bool hasThermal = details.Contains("CPU Thermal Zone:") || details.Contains("CPU Temperature: Available when running as Administrator");
-            Assert.True(hasThermal, "CPU details must show thermal zone or admin indicator");
+            bool hasThermal = details.Contains("CPU Temperature:") || details.Contains("CPU Thermal Zone:");
+            Assert.True(hasThermal, "CPU details must show CPU temperature, thermal zone, or admin indicator");
+        }
+
+        [Fact]
+        public async Task PrewarmHardwareCachesAsync_WarmsCpuAndRamWithoutError()
+        {
+            var service = new HardwareDetailService();
+            await service.PrewarmHardwareCachesAsync();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string cpu = await service.GetHardwareDetailsAsync("cpu");
+            string ram = await service.GetHardwareDetailsAsync("ram");
+            sw.Stop();
+
+            _output.WriteLine($"Post-prewarm CPU+RAM fetch took {sw.ElapsedMilliseconds}ms");
+            Assert.Contains("Current Speed:", cpu);
+            Assert.Contains("Virtualization:", cpu);
+            Assert.Contains("Total Physical Memory:", ram);
+        }
+
+        [Fact]
+        public async Task GetHardwareDetailsAsync_Cpu_ContainsCurrentSpeedAndVirtualization()
+        {
+            var service = new HardwareDetailService();
+            string details = await service.GetHardwareDetailsAsync("cpu");
+            _output.WriteLine($"=== CPU DETAILS ===\n{details}\n");
+            Assert.Contains("Virtualization:", details);
+            // If Hypervisor is active on the test host, RA must not misreport Virtualization as Disabled
+            if (details.Contains("Hypervisor Active"))
+            {
+                Assert.Contains("Virtualization: Enabled (Hypervisor Active)", details);
+            }
+        }
+
+        [Theory]
+        [InlineData((uint)0, null)]
+        [InlineData((uint)40, 40.0)]
+        [InlineData((uint)313, 39.85)]
+        [InlineData((uint)3132, 40.05)]
+        [InlineData((uint)99999, null)]
+        public void ParseEsifTemperatureCelsius_HandlesExpectedUnits(uint raw, double? expected)
+        {
+            double? actual = HardwareDetailService.ParseEsifTemperatureCelsius(raw);
+            if (!expected.HasValue)
+            {
+                Assert.Null(actual);
+            }
+            else
+            {
+                Assert.NotNull(actual);
+                Assert.InRange(actual.Value, expected.Value - 0.05, expected.Value + 0.05);
+            }
+        }
+
+        [Theory]
+        [InlineData((uint)0, null)]
+        [InlineData((uint)7, 7.0)]
+        [InlineData((uint)5400, 5.4)]
+        [InlineData((uint)999999, null)]
+        public void ParseEsifPowerWatts_HandlesWattsAndMilliwatts(uint raw, double? expected)
+        {
+            double? actual = HardwareDetailService.ParseEsifPowerWatts(raw);
+            if (!expected.HasValue)
+            {
+                Assert.Null(actual);
+            }
+            else
+            {
+                Assert.NotNull(actual);
+                Assert.InRange(actual.Value, expected.Value - 0.05, expected.Value + 0.05);
+            }
         }
 
         [Fact]

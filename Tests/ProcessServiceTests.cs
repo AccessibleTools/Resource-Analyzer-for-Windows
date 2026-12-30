@@ -526,11 +526,7 @@ namespace ResourceAnalyzer.Tests
                 new ProcessItem { Pid = 1234, Name = "chrome.exe", Description = "Google Chrome", CpuPercent = 85.0, MemoryBytes = 2L * 1024 * 1024 * 1024 }
             };
 
-            var actionable = processes.Where(p =>
-                p.Pid > 4 &&
-                !p.Name.Equals("Idle", System.StringComparison.OrdinalIgnoreCase) &&
-                !p.Name.Equals("System Idle Process", System.StringComparison.OrdinalIgnoreCase) &&
-                !p.Name.Equals("System", System.StringComparison.OrdinalIgnoreCase)).ToList();
+            var actionable = MainWindow.FilterActionableProcesses(processes).ToList();
 
             Assert.Single(actionable);
             Assert.Equal("chrome.exe", actionable[0].Name);

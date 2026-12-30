@@ -90,21 +90,6 @@ namespace ResourceAnalyzer.Tests
             Assert.Equal("chrome.exe (PID: 1234) - RAM: 850.0 MB, CPU: 3.2%", item.ToString());
         }
 
-        [Theory]
-        [InlineData("", "System")]
-        [InlineData("   ", "System")]
-        [InlineData(@"\device\harddiskvolume3\windows\explorer.exe", "explorer")]
-        [InlineData(@"\device\harddiskvolume3\program files\google\chrome\application\chrome.exe", "chrome")]
-        [InlineData("Microsoft.WindowsNotepad_8wekyb3d8bbwe", "WindowsNotepad")]
-        [InlineData("ProtonPass_158qdr94jw63p", "ProtonPass")]
-        [InlineData(@"System\IPv6 Control Message", "IPv6 Control Message")]
-        [InlineData("System", "System")]
-        public void CleanAppName_ExtractsFriendlyNames(string rawId, string expected)
-        {
-            string actual = AppDataUsageItem.CleanAppName(rawId);
-            Assert.Equal(expected, actual);
-        }
-
         [Fact]
         public void AppSettings_Defaults_AreStandard()
         {

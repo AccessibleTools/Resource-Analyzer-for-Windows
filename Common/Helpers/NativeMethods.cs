@@ -310,6 +310,7 @@ namespace ResourceAnalyzer.Helpers
             public int BusType;
             public string VendorId;
             public string ProductId;
+            public string FirmwareVersion;
             public string SerialNumber;
         }
 
@@ -340,11 +341,13 @@ namespace ResourceAnalyzer.Helpers
                             bool removable = Marshal.ReadByte(outBuf, 10) != 0;
                             int vendorOffset = Marshal.ReadInt32(outBuf, 12);
                             int prodOffset = Marshal.ReadInt32(outBuf, 16);
+                            int revOffset = Marshal.ReadInt32(outBuf, 20);
                             int serialOffset = Marshal.ReadInt32(outBuf, 24);
                             int busType = Marshal.ReadInt32(outBuf, 28);
 
                             string vendor = "";
                             string prod = "";
+                            string firmware = "";
                             string serial = "";
 
                             if (vendorOffset > 0 && vendorOffset < ret)
@@ -354,6 +357,10 @@ namespace ResourceAnalyzer.Helpers
                             if (prodOffset > 0 && prodOffset < ret)
                             {
                                 prod = Marshal.PtrToStringAnsi(new IntPtr(outBuf.ToInt64() + prodOffset))?.Trim() ?? "";
+                            }
+                            if (revOffset > 0 && revOffset < ret)
+                            {
+                                firmware = Marshal.PtrToStringAnsi(new IntPtr(outBuf.ToInt64() + revOffset))?.Trim() ?? "";
                             }
                             if (serialOffset > 0 && serialOffset < ret)
                             {
@@ -366,6 +373,7 @@ namespace ResourceAnalyzer.Helpers
                                 BusType = busType,
                                 VendorId = vendor,
                                 ProductId = prod,
+                                FirmwareVersion = firmware,
                                 SerialNumber = serial
                             };
                         }
@@ -378,6 +386,231 @@ namespace ResourceAnalyzer.Helpers
                 }
             }
             catch { }
+            return null;
+        }
+
+        public struct DiskHealthTelemetry
+        {
+            public bool HasNvmeTelemetry;
+            public string FirmwareVersion;
+            public string SerialNumber;
+            public byte CriticalWarning;
+            public int? TemperatureCelsius;
+            public int[]? ExtraTemperatureSensorsCelsius;
+            public int? HealthRemainingPercent;
+            public byte PercentageUsed;
+            public byte AvailableSparePercent;
+            public byte AvailableSpareThresholdPercent;
+            public long HostReadBytes;
+            public long HostWrittenBytes;
+            public ulong ControllerBusyMinutes;
+            public ulong PowerCycles;
+            public ulong PowerOnHours;
+            public ulong UnsafeShutdowns;
+            public ulong MediaErrors;
+            public ulong ErrorInfoLogEntries;
+            public uint WarningTempMinutes;
+            public uint CriticalTempMinutes;
+        }
+
+        internal static DiskHealthTelemetry? ParseNvmeHealthLog(ReadOnlySpan<byte> logBytes)
+        {
+            if (logBytes.Length < 192) return null;
+
+            byte criticalWarning = logBytes[0];
+            int tempKelvin = logBytes[1] | (logBytes[2] << 8);
+            int? tempCelsius = (tempKelvin >= 200 && tempKelvin <= 450) ? tempKelvin - 273 : null;
+            byte availSpare = Math.Min((byte)100, logBytes[3]);
+            byte availSpareThreshold = Math.Min((byte)100, logBytes[4]);
+            byte pctUsed = logBytes[5];
+            int healthRemaining = Math.Clamp(100 - pctUsed, 0, 100);
+
+            ulong unitsRead = BitConverter.ToUInt64(logBytes.Slice(32, 8));
+            ulong unitsWritten = BitConverter.ToUInt64(logBytes.Slice(48, 8));
+            ulong busyMinutes = BitConverter.ToUInt64(logBytes.Slice(96, 8));
+            ulong powerCycles = BitConverter.ToUInt64(logBytes.Slice(112, 8));
+            ulong powerOnHours = BitConverter.ToUInt64(logBytes.Slice(128, 8));
+            ulong unsafeShutdowns = BitConverter.ToUInt64(logBytes.Slice(144, 8));
+            ulong mediaErrors = BitConverter.ToUInt64(logBytes.Slice(160, 8));
+            ulong errorLogEntries = BitConverter.ToUInt64(logBytes.Slice(176, 8));
+
+            uint warnTempMins = logBytes.Length >= 196 ? BitConverter.ToUInt32(logBytes.Slice(192, 4)) : 0;
+            uint critTempMins = logBytes.Length >= 200 ? BitConverter.ToUInt32(logBytes.Slice(196, 4)) : 0;
+
+            int[]? extraSensors = null;
+            if (logBytes.Length >= 216)
+            {
+                var sensorList = new System.Collections.Generic.List<int>();
+                for (int s = 0; s < 8; s++)
+                {
+                    ushort sk = BitConverter.ToUInt16(logBytes.Slice(200 + s * 2, 2));
+                    if (sk >= 200 && sk <= 450)
+                    {
+                        sensorList.Add(sk - 273);
+                    }
+                }
+                if (sensorList.Count > 0)
+                {
+                    extraSensors = sensorList.ToArray();
+                }
+            }
+
+            long SafeUnitsToBytes(ulong units)
+            {
+                const ulong unitBytes = 512_000UL;
+                if (units >= (ulong)long.MaxValue / unitBytes) return long.MaxValue;
+                return (long)(units * unitBytes);
+            }
+
+            return new DiskHealthTelemetry
+            {
+                HasNvmeTelemetry = true,
+                FirmwareVersion = string.Empty,
+                SerialNumber = string.Empty,
+                CriticalWarning = criticalWarning,
+                TemperatureCelsius = tempCelsius,
+                ExtraTemperatureSensorsCelsius = extraSensors,
+                HealthRemainingPercent = healthRemaining,
+                PercentageUsed = pctUsed,
+                AvailableSparePercent = availSpare,
+                AvailableSpareThresholdPercent = availSpareThreshold,
+                HostReadBytes = SafeUnitsToBytes(unitsRead),
+                HostWrittenBytes = SafeUnitsToBytes(unitsWritten),
+                ControllerBusyMinutes = busyMinutes,
+                PowerCycles = powerCycles,
+                PowerOnHours = powerOnHours,
+                UnsafeShutdowns = unsafeShutdowns,
+                MediaErrors = mediaErrors,
+                ErrorInfoLogEntries = errorLogEntries,
+                WarningTempMinutes = warnTempMins,
+                CriticalTempMinutes = critTempMins
+            };
+        }
+
+        private static DiskHealthTelemetry? TryQueryNvmeHealthProperty(Microsoft.Win32.SafeHandles.SafeFileHandle handle, uint propertyId)
+        {
+            const int headerSize = 8; // PropertyId (4) + QueryType (4)
+            const int protoDataSize = 40;
+            const int logSize = 512;
+            int totalSize = headerSize + protoDataSize + logSize;
+
+            IntPtr buf = Marshal.AllocHGlobal(totalSize);
+            try
+            {
+                for (int i = 0; i < totalSize; i += 4)
+                {
+                    Marshal.WriteInt32(buf, i, 0);
+                }
+
+                Marshal.WriteInt32(buf, 0, (int)propertyId);
+                Marshal.WriteInt32(buf, 4, 0); // PropertyStandardQuery
+                Marshal.WriteInt32(buf, headerSize + 0, 3);      // ProtocolTypeNvme
+                Marshal.WriteInt32(buf, headerSize + 4, 2);      // NVMeDataTypeLogPage
+                Marshal.WriteInt32(buf, headerSize + 8, 2);      // LogPage 0x02 (SMART / Health)
+                Marshal.WriteInt32(buf, headerSize + 12, 0);     // SubValue
+                Marshal.WriteInt32(buf, headerSize + 16, protoDataSize);
+                Marshal.WriteInt32(buf, headerSize + 20, logSize);
+
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, buf, (uint)totalSize, buf, (uint)totalSize, out uint ret, IntPtr.Zero) &&
+                    ret >= headerSize + protoDataSize + 192)
+                {
+                    byte[] managedLog = new byte[logSize];
+                    Marshal.Copy(new IntPtr(buf.ToInt64() + headerSize + protoDataSize), managedLog, 0, logSize);
+                    return ParseNvmeHealthLog(managedLog);
+                }
+            }
+            catch { }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            return null;
+        }
+
+        private static int? TryQueryStorageTemperature(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+        {
+            IntPtr inBuf = Marshal.AllocHGlobal(12);
+            IntPtr outBuf = Marshal.AllocHGlobal(256);
+            try
+            {
+                Marshal.WriteInt32(inBuf, 0, 52); // StorageDeviceTemperatureProperty
+                Marshal.WriteInt32(inBuf, 4, 0);  // PropertyStandardQuery
+                Marshal.WriteInt32(inBuf, 8, 0);
+
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, inBuf, 12, outBuf, 256, out uint ret, IntPtr.Zero) && ret >= 40)
+                {
+                    ushort infoCount = (ushort)Marshal.ReadInt16(outBuf, 12);
+                    if (infoCount > 0)
+                    {
+                        short tempC = Marshal.ReadInt16(outBuf, 26);
+                        if (tempC >= -40 && tempC <= 150)
+                        {
+                            return tempC;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                Marshal.FreeHGlobal(inBuf);
+                Marshal.FreeHGlobal(outBuf);
+            }
+            return null;
+        }
+
+        public static DiskHealthTelemetry? QueryDiskHealthTelemetry(int diskIndex, bool isRunningAsAdmin)
+        {
+            if (diskIndex < 0) return null;
+
+            var devProp = QueryDiskStorageProperty(diskIndex);
+            string firmware = devProp?.FirmwareVersion ?? string.Empty;
+            string serial = devProp?.SerialNumber ?? string.Empty;
+
+            string path = $@"\\.\PhysicalDrive{diskIndex}";
+            uint[] accessLevels = isRunningAsAdmin
+                ? new uint[] { 0, 0x80000000u | 0x40000000u }
+                : new uint[] { 0 };
+
+            int? fallbackTemp = null;
+
+            foreach (uint desiredAccess in accessLevels)
+            {
+                try
+                {
+                    using var handle = CreateFile(path, desiredAccess, 1 | 2 | 4, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                    if (handle.IsInvalid) continue;
+
+                    // Try StorageDeviceProtocolSpecificProperty (50) first, then StorageAdapterProtocolSpecificProperty (49)
+                    var nvme = TryQueryNvmeHealthProperty(handle, 50) ?? TryQueryNvmeHealthProperty(handle, 49);
+                    if (nvme.HasValue)
+                    {
+                        var v = nvme.Value;
+                        v.FirmwareVersion = firmware;
+                        v.SerialNumber = serial;
+                        if (!v.TemperatureCelsius.HasValue)
+                        {
+                            v.TemperatureCelsius = TryQueryStorageTemperature(handle) ?? fallbackTemp;
+                        }
+                        return v;
+                    }
+
+                    fallbackTemp ??= TryQueryStorageTemperature(handle);
+                }
+                catch { }
+            }
+
+            if (fallbackTemp.HasValue || !string.IsNullOrEmpty(firmware) || !string.IsNullOrEmpty(serial))
+            {
+                return new DiskHealthTelemetry
+                {
+                    HasNvmeTelemetry = false,
+                    FirmwareVersion = firmware,
+                    SerialNumber = serial,
+                    TemperatureCelsius = fallbackTemp
+                };
+            }
+
             return null;
         }
 

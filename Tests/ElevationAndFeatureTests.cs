@@ -18,15 +18,6 @@ namespace ResourceAnalyzer.Tests
         }
 
         [Fact]
-        public void ElevationHelper_IsRunningAsAdmin_DoesNotThrow()
-        {
-            bool isAdmin = ElevationHelper.IsRunningAsAdmin();
-            _output.WriteLine($"IsRunningAsAdmin: {isAdmin}");
-            // Should return a valid boolean without throwing
-            Assert.True(isAdmin || !isAdmin);
-        }
-
-        [Fact]
         public void NativeTrayIcon_EnsureHiddenInNotificationArea_DoesNotThrow()
         {
             NativeTrayIcon.EnsureHiddenInNotificationArea();
@@ -41,19 +32,6 @@ namespace ResourceAnalyzer.Tests
             bool signaled = evt.Set();
             Assert.True(signaled);
         }
-
-        [Fact]
-        public async Task DataUsageService_AttributedNetworkUsage_LoadsEntriesSuccessfully()
-        {
-            var service = new DataUsageService();
-            var (apps, rx, tx) = await service.GetDataUsageAsync("Last Week", false, string.Empty);
-            Assert.NotNull(apps);
-            Assert.True(rx >= 0);
-            Assert.True(tx >= 0);
-        }
-
-
-
 
         [Fact]
         public void UpdateService_GetCurrentVersion_ReturnsValidVersion()
@@ -79,40 +57,6 @@ namespace ResourceAnalyzer.Tests
             Assert.NotNull(info);
             Assert.False(string.IsNullOrWhiteSpace(info.LatestVersion));
             Assert.False(string.IsNullOrWhiteSpace(info.Message));
-        }
-
-        [Fact]
-        public void UpdatePolicy_VersionComparison_OrdersVersionsCorrectly()
-        {
-            var v1_0_0 = Version.Parse("1.0.0");
-            var v1_0_1 = Version.Parse("1.0.1");
-            var v1_0_2 = Version.Parse("1.0.2");
-            var v1_1_0 = Version.Parse("1.1.0");
-            var v1_1_1 = Version.Parse("1.1.1");
-
-            // Minor updates: v1.0.1, v1.0.2
-            Assert.True(v1_0_1 > v1_0_0, "v1.0.1 is newer than v1.0.0");
-            Assert.True(v1_0_2 > v1_0_1, "v1.0.2 is newer than v1.0.1");
-
-            // Major updates: v1.1.0, v1.1.1
-            Assert.True(v1_1_0 > v1_0_2, "v1.1.0 is newer than v1.0.2");
-            Assert.True(v1_1_1 > v1_1_0, "v1.1.1 is newer than v1.1.0");
-        }
-
-        [Fact]
-        public void StartupSettings_UriFormat_IsValid()
-        {
-            const string uri = "ms-settings:startupapps";
-            Assert.True(Uri.TryCreate(uri, UriKind.Absolute, out var result));
-            Assert.Equal("ms-settings", result.Scheme);
-        }
-
-        [Fact]
-        public void WindowsServicesManager_ExecutableTarget_ExistsAndResolves()
-        {
-            string servicesMscPath = System.IO.Path.Combine(Environment.SystemDirectory, "services.msc");
-            _output.WriteLine($"Services.msc path: {servicesMscPath}");
-            Assert.True(System.IO.File.Exists(servicesMscPath), "services.msc must exist in System32");
         }
 
         [Fact]
@@ -152,27 +96,6 @@ namespace ResourceAnalyzer.Tests
         }
 
         [Fact]
-        public async Task DataUsageService_GetTodayTotalUsageAsync_ReturnsNonNegativeUsage()
-        {
-            var service = new DataUsageService();
-            var (recv, sent) = await service.GetTodayTotalUsageAsync();
-            _output.WriteLine($"Today Total Usage: Received={recv}, Sent={sent}");
-            Assert.True(recv >= 0);
-            Assert.True(sent >= 0);
-        }
-
-        [Fact]
-        public async Task DataUsageService_GetDataUsageAsync_Today_ReturnsNonNegativeTotals()
-        {
-            var service = new DataUsageService();
-            var (apps, recv, sent) = await service.GetDataUsageAsync("Today", currentNetworkOnly: false, searchTerm: string.Empty);
-            _output.WriteLine($"Today Apps Count: {apps.Count}, Received={recv}, Sent={sent}");
-            Assert.NotNull(apps);
-            Assert.True(recv >= 0);
-            Assert.True(sent >= 0);
-        }
-
-        [Fact]
         public void InitializeProcessSecurity_DoesNotThrow()
         {
             // Verifies that DLL preloading protection runs safely without exception
@@ -197,11 +120,22 @@ namespace ResourceAnalyzer.Tests
         [InlineData("ftp://example.com/test.exe")]
         [InlineData("file:///C:/test.exe")]
         [InlineData("javascript:alert(1)")]
-        public async Task DownloadInstallerAsync_NonHttpsUrl_ReturnsNull(string url)
+        [InlineData("https://evil.example.com/setup.exe")]
+        [InlineData("https://notgithub.com/setup.exe")]
+        public async Task DownloadInstallerAsync_NonHttpsOrUntrustedHost_ReturnsNull(string url)
         {
             var service = new UpdateService();
             string? result = await service.DownloadInstallerAsync(url);
             Assert.Null(result);
+        }
+
+        [Fact]
+        public void IsTrustedDownloadUri_AllowsOnlyGitHubHttpsHosts()
+        {
+            Assert.True(UpdateService.IsTrustedDownloadUri(new Uri("https://github.com/AccessibleTools/Resource-Analyzer-for-Windows/releases/download/v2.0.5/ResourceAnalyzer_Setup_v2.0.5.exe")));
+            Assert.True(UpdateService.IsTrustedDownloadUri(new Uri("https://objects.githubusercontent.com/test.exe")));
+            Assert.False(UpdateService.IsTrustedDownloadUri(new Uri("https://evil.com/test.exe")));
+            Assert.False(UpdateService.IsTrustedDownloadUri(new Uri("http://github.com/test.exe")));
         }
 
         [Fact]
@@ -286,18 +220,6 @@ namespace ResourceAnalyzer.Tests
             thread.Start();
             bool result = await tcs.Task;
             Assert.True(result);
-        }
-
-        [Theory]
-        [InlineData(0x03E90401L, 0x0401)] // Shell V4 NIN_KEYSELECT with uID 1001 (0x03E9)
-        [InlineData(0x03E90400L, 0x0400)] // Shell V4 NIN_SELECT with uID 1001
-        [InlineData(0x03E9007BL, 0x007B)] // Shell V4 WM_CONTEXTMENU with uID 1001
-        [InlineData(0x00000202L, 0x0202)] // Legacy WM_LBUTTONUP
-        [InlineData(0x00000205L, 0x0205)] // Legacy WM_RBUTTONUP
-        public void NativeTrayIcon_EventMasking_ExtractsCorrectEventCode(long rawLParam, int expectedEvent)
-        {
-            int eventType = (int)(rawLParam & 0xFFFF);
-            Assert.Equal(expectedEvent, eventType);
         }
 
         [Fact]

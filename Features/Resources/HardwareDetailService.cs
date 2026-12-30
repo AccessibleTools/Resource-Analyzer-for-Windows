@@ -17,6 +17,7 @@ namespace ResourceAnalyzer.Services
     public interface IHardwareDetailService
     {
         Task<string> GetHardwareDetailsAsync(string resourceId);
+        Task PrewarmHardwareCachesAsync();
         Task<string> GenerateSystemSnapshotAsync();
         Task<(int ProcessCount, long FreedBytes, string UpdatedDetails)> FlushMemoryCacheAsync();
     }
@@ -35,6 +36,50 @@ namespace ResourceAnalyzer.Services
         private static string? _cachedRamStaticInfo;
         private static string? _cachedGpuStaticInfo;
         private static string? _cachedDisplayStaticInfo;
+        private static readonly object _cpuStaticLock = new();
+        private static readonly object _ramStaticLock = new();
+
+        // Pre-warmed Processor Information performance counters for 0ms live CPU frequency/turbo reads
+        private static PerformanceCounter? _cpuPerfCounter;
+        private static PerformanceCounter? _cpuMaxFreqCounter;
+        private static volatile bool _cpuPerfCountersReady;
+        private static readonly object _cpuPerfInitLock = new();
+
+        public async Task PrewarmHardwareCachesAsync()
+        {
+            try
+            {
+                // Warm static CPU/RAM WMI caches and native perf counters concurrently on startup
+                await Task.WhenAll(
+                    GetHardwareDetailsAsync("cpu"),
+                    GetHardwareDetailsAsync("ram"),
+                    Task.Run(() => EnsureCpuPerfCountersInitialized())).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        private static void EnsureCpuPerfCountersInitialized()
+        {
+            if (_cpuPerfCountersReady) return;
+            lock (_cpuPerfInitLock)
+            {
+                if (_cpuPerfCountersReady) return;
+                try
+                {
+                    var perf = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total");
+                    var maxFreq = new PerformanceCounter("Processor Information", "% of Maximum Frequency", "_Total");
+                    _ = perf.NextValue();
+                    _ = maxFreq.NextValue();
+                    System.Threading.Thread.Sleep(150);
+                    _ = perf.NextValue();
+                    _ = maxFreq.NextValue();
+                    _cpuPerfCounter = perf;
+                    _cpuMaxFreqCounter = maxFreq;
+                    _cpuPerfCountersReady = true;
+                }
+                catch { }
+            }
+        }
 
         private static readonly Dictionary<string, (PerformanceCounter? Read, PerformanceCounter? Write)> _diskCounters = new(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, (double Read, double Write)> _latestDiskSpeeds = new(StringComparer.OrdinalIgnoreCase);
@@ -201,7 +246,7 @@ namespace ResourceAnalyzer.Services
             sb.AppendLine($"Architecture: {RuntimeInformation.OSArchitecture} ({bitness})");
             sb.AppendLine($"Power Mode: {GetActivePowerPlan()}");
 
-            // Live Frequency Scaling & Thermal Throttling Telemetry (via native Powrprof + Processor Information)
+            // Live Frequency Scaling, Thermal, and Static Info (execute WMI stages in parallel when uncached)
             var powerLimits = NativeMethods.GetProcessorPowerLimits();
             uint freqScalingPct = 0;
             if (powerLimits.HasValue && powerLimits.Value.MaxMhz > 0)
@@ -210,28 +255,71 @@ namespace ResourceAnalyzer.Services
             }
 
             uint procPerf = 0;
-            try
+            var thermalSb = new StringBuilder();
+
+            var perfTask = Task.Run(() =>
             {
-                using var perfSearcher = new ManagementObjectSearcher(
-                    "SELECT PercentofMaximumFrequency, PercentProcessorPerformance FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'");
-                using var perfColl = perfSearcher.Get();
-                foreach (ManagementObject obj in perfColl)
+                uint localProcPerf = 0;
+                uint localMaxFreq = 0;
+                if (_cpuPerfCountersReady && _cpuPerfCounter != null && _cpuMaxFreqCounter != null)
                 {
-                    using (obj)
+                    try
                     {
-                        if (obj["PercentofMaximumFrequency"] != null && uint.TryParse(obj["PercentofMaximumFrequency"]?.ToString(), out uint maxFreqPct))
-                        {
-                            freqScalingPct = maxFreqPct;
-                        }
-                        if (obj["PercentProcessorPerformance"] != null && uint.TryParse(obj["PercentProcessorPerformance"]?.ToString(), out uint pPerf))
-                        {
-                            procPerf = pPerf;
-                        }
-                        break;
+                        float pPerf = _cpuPerfCounter.NextValue();
+                        float mFreq = _cpuMaxFreqCounter.NextValue();
+                        if (pPerf > 0) localProcPerf = (uint)Math.Round(pPerf);
+                        if (mFreq > 0) localMaxFreq = (uint)Math.Round(mFreq);
                     }
+                    catch { }
                 }
+                else
+                {
+                    try
+                    {
+                        using var perfSearcher = new ManagementObjectSearcher(
+                            "SELECT PercentofMaximumFrequency, PercentProcessorPerformance FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'");
+                        using var perfColl = perfSearcher.Get();
+                        foreach (ManagementObject obj in perfColl)
+                        {
+                            using (obj)
+                            {
+                                if (obj["PercentofMaximumFrequency"] != null && uint.TryParse(obj["PercentofMaximumFrequency"]?.ToString(), out uint maxFreqPct))
+                                {
+                                    localMaxFreq = maxFreqPct;
+                                }
+                                if (obj["PercentProcessorPerformance"] != null && uint.TryParse(obj["PercentProcessorPerformance"]?.ToString(), out uint pPerf))
+                                {
+                                    localProcPerf = pPerf;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                return (localProcPerf, localMaxFreq);
+            });
+
+            var thermalTask = Task.Run(() => AppendCpuThermalAndPowerTelemetry(thermalSb));
+            var staticTask = _cachedCpuStaticInfo == null ? Task.Run(() => EnsureCpuStaticInfo()) : Task.CompletedTask;
+
+            Task.WhenAll(perfTask, thermalTask, staticTask).GetAwaiter().GetResult();
+
+            var (measuredProcPerf, measuredMaxFreq) = perfTask.Result;
+            if (measuredMaxFreq > 0) freqScalingPct = measuredMaxFreq;
+            if (measuredProcPerf > 0) procPerf = measuredProcPerf;
+
+            uint currentSpeedMhz = 0;
+            if (powerLimits.HasValue && powerLimits.Value.MaxMhz > 0)
+            {
+                currentSpeedMhz = procPerf > 0
+                    ? (uint)Math.Round(powerLimits.Value.MaxMhz * (procPerf / 100.0))
+                    : powerLimits.Value.CurrentMhz;
             }
-            catch { }
+            if (currentSpeedMhz > 0)
+            {
+                sb.AppendLine($"Current Speed: {currentSpeedMhz / 1000.0:F2} GHz ({currentSpeedMhz} MHz)");
+            }
 
             if (freqScalingPct > 0)
             {
@@ -270,46 +358,72 @@ namespace ResourceAnalyzer.Services
                 }
             }
 
-            // ACPI Thermal Zone Temperature (if supported by OEM ACPI)
-            bool thermalReported = false;
-            try
+            sb.Append(thermalSb);
+            sb.Append(_cachedCpuStaticInfo ?? EnsureCpuStaticInfo());
+            return sb.ToString().TrimEnd();
+        }
+
+        private static string EnsureCpuStaticInfo()
+        {
+            if (_cachedCpuStaticInfo != null) return _cachedCpuStaticInfo;
+
+            lock (_cpuStaticLock)
             {
-                using var thermalSearcher = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentTemperature, CriticalTripPoint FROM MSAcpi_ThermalZoneTemperature");
-                using var thermalColl = thermalSearcher.Get();
-                foreach (ManagementObject obj in thermalColl)
+                if (_cachedCpuStaticInfo != null) return _cachedCpuStaticInfo;
+
+                var staticSb = new StringBuilder();
+                bool needVirtFallback = !NativeMethods.IsProcessorFeaturePresent(NativeMethods.PF_VIRT_FIRMWARE_ENABLED);
+
+                // Query Win32_Processor (Socket + optional Virtualization) and Win32_ComputerSystem (HypervisorPresent) in parallel
+                var procQueryTask = Task.Run(() =>
                 {
-                    using (obj)
+                    string procSocket = string.Empty;
+                    bool? procVirt = null;
+                    try
                     {
-                        if (obj["CurrentTemperature"] != null && uint.TryParse(obj["CurrentTemperature"]?.ToString(), out uint rawTemp))
+                        using var searcher = new ManagementObjectSearcher("SELECT SocketDesignation, VirtualizationFirmwareEnabled FROM Win32_Processor");
+                        using var procColl = searcher.Get();
+                        foreach (ManagementObject obj in procColl)
                         {
-                            double tempC = (rawTemp / 10.0) - 273.15;
-                            if (tempC is > 0 and < 150)
+                            using (obj)
                             {
-                                string tripStr = string.Empty;
-                                if (obj["CriticalTripPoint"] != null && uint.TryParse(obj["CriticalTripPoint"]?.ToString(), out uint rawTrip))
+                                procSocket = obj["SocketDesignation"]?.ToString()?.Trim() ?? string.Empty;
+                                if (obj["VirtualizationFirmwareEnabled"] != null)
                                 {
-                                    double tripC = (rawTrip / 10.0) - 273.15;
-                                    if (tripC is > 0 and < 150) tripStr = $" (Critical Limit: {tripC:F0}°C)";
+                                    procVirt = Convert.ToBoolean(obj["VirtualizationFirmwareEnabled"]);
                                 }
-                                sb.AppendLine($"CPU Thermal Zone: {tempC:F1}°C{tripStr}");
-                                thermalReported = true;
                                 break;
                             }
                         }
                     }
-                }
-            }
-            catch { }
+                    catch { }
+                    return (procSocket, procVirt);
+                });
 
-            if (!thermalReported && !ElevationHelper.IsRunningAsAdmin())
-            {
-                sb.AppendLine("CPU Temperature: Available when running as Administrator");
-            }
-
-            // Static CPU & System Info (Cached so queries only run once)
-            if (_cachedCpuStaticInfo == null)
-            {
-                var staticSb = new StringBuilder();
+                var hvQueryTask = needVirtFallback
+                    ? Task.Run(() =>
+                    {
+                        bool hvActive = false;
+                        try
+                        {
+                            using var hvSearcher = new ManagementObjectSearcher("SELECT HypervisorPresent FROM Win32_ComputerSystem");
+                            using var hvColl = hvSearcher.Get();
+                            foreach (ManagementObject hvObj in hvColl)
+                            {
+                                using (hvObj)
+                                {
+                                    if (hvObj["HypervisorPresent"] != null && Convert.ToBoolean(hvObj["HypervisorPresent"]))
+                                    {
+                                        hvActive = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                        return hvActive;
+                    })
+                    : Task.FromResult(false);
 
                 // 1. Computer Model & Manufacturer (Instant Registry check, fallback to WMI)
                 string mfg = string.Empty;
@@ -387,29 +501,7 @@ namespace ResourceAnalyzer.Services
                     staticSb.AppendLine($"BIOS Version: {biosMfg} {biosVer}".Trim());
                 }
 
-                // 3. Socket Designation
-                string socket = string.Empty;
-                try
-                {
-                    using var searcher = new ManagementObjectSearcher("SELECT SocketDesignation FROM Win32_Processor");
-                    using var procColl = searcher.Get();
-                    foreach (ManagementObject obj in procColl)
-                    {
-                        using (obj)
-                        {
-                            socket = obj["SocketDesignation"]?.ToString()?.Trim() ?? string.Empty;
-                            break;
-                        }
-                    }
-                }
-                catch { }
-
-                if (!string.IsNullOrEmpty(socket))
-                {
-                    staticSb.AppendLine($"Socket: {socket}");
-                }
-
-                // 4. Modern CPU Topology & Cache via Win32 GetLogicalProcessorInformationEx (< 0.05ms)
+                // 3. Topology, Cache, and Virtualization while WMI tasks finish in parallel
                 var topo = NativeMethods.GetCpuTopology();
                 if (topo.HasValue)
                 {
@@ -424,7 +516,6 @@ namespace ResourceAnalyzer.Services
 
                     staticSb.AppendLine($"Logical Processors: {Environment.ProcessorCount}");
 
-                    // Base Clock Speed from registry CentralProcessor\0\~MHz
                     uint baseClockMhz = 0;
                     try
                     {
@@ -441,7 +532,6 @@ namespace ResourceAnalyzer.Services
                         staticSb.AppendLine($"Base Clock Speed: {baseClockMhz / 1000.0:F2} GHz ({baseClockMhz} MHz)");
                     }
 
-                    // Cache hierarchy (L1 Data + Instruction, L2, L3)
                     if (topo.Value.L1DataCacheBytes > 0 || topo.Value.L1InstructionCacheBytes > 0)
                     {
                         long l1Total = topo.Value.L1DataCacheBytes + topo.Value.L1InstructionCacheBytes;
@@ -456,9 +546,19 @@ namespace ResourceAnalyzer.Services
                         staticSb.AppendLine($"L3 Cache: {FormatHelper.FormatBytes(topo.Value.L3CacheBytes)}");
                     }
                 }
-                else
+
+                Task.WhenAll(procQueryTask, hvQueryTask).GetAwaiter().GetResult();
+                var (socket, wmiVirt) = procQueryTask.Result;
+                bool hypervisorActive = hvQueryTask.Result;
+
+                if (!string.IsNullOrEmpty(socket))
                 {
-                    // Fallback to WMI Win32_Processor if GetLogicalProcessorInformationEx failed
+                    staticSb.AppendLine($"Socket: {socket}");
+                }
+
+                // Fallback to WMI Win32_Processor if GetLogicalProcessorInformationEx failed
+                if (!topo.HasValue)
+                {
                     try
                     {
                         using var searcher = new ManagementObjectSearcher("SELECT NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, L2CacheSize, L3CacheSize FROM Win32_Processor");
@@ -484,41 +584,24 @@ namespace ResourceAnalyzer.Services
                     catch { }
                 }
 
-                // 5. Virtualization (Win32 IsProcessorFeaturePresent + WMI verification)
-                bool virtEnabled = NativeMethods.IsProcessorFeaturePresent(NativeMethods.PF_VIRT_FIRMWARE_ENABLED);
-                if (virtEnabled)
+                // 4. Virtualization (Win32 IsProcessorFeaturePresent + HypervisorPresent + WMI verification)
+                // Note: When Hyper-V / VBS / Core Isolation Memory Integrity is active, Windows masks raw VT-x/AMD-V
+                // flags from the root OS, so HypervisorPresent must be checked before reporting Disabled.
+                if (!needVirtFallback)
+                {
+                    staticSb.AppendLine("Virtualization: Enabled in Firmware (VT-x / AMD-V)");
+                }
+                else if (hypervisorActive)
+                {
+                    staticSb.AppendLine("Virtualization: Enabled (Hypervisor Active)");
+                }
+                else if (wmiVirt == true)
                 {
                     staticSb.AppendLine("Virtualization: Enabled in Firmware (VT-x / AMD-V)");
                 }
                 else
                 {
-                    bool? wmiVirt = null;
-                    try
-                    {
-                        using var vSearcher = new ManagementObjectSearcher("SELECT VirtualizationFirmwareEnabled FROM Win32_Processor");
-                        using var vColl = vSearcher.Get();
-                        foreach (ManagementObject vObj in vColl)
-                        {
-                            using (vObj)
-                            {
-                                if (vObj["VirtualizationFirmwareEnabled"] != null)
-                                {
-                                    wmiVirt = Convert.ToBoolean(vObj["VirtualizationFirmwareEnabled"]);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    if (wmiVirt == true)
-                    {
-                        staticSb.AppendLine("Virtualization: Enabled in Firmware (VT-x / AMD-V)");
-                    }
-                    else
-                    {
-                        staticSb.AppendLine("Virtualization: Disabled");
-                    }
+                    staticSb.AppendLine("Virtualization: Disabled");
                 }
 
                 if (staticSb.Length == 0)
@@ -527,10 +610,127 @@ namespace ResourceAnalyzer.Services
                 }
 
                 _cachedCpuStaticInfo = staticSb.ToString();
+                return _cachedCpuStaticInfo;
+            }
+        }
+
+        internal static double? ParseEsifTemperatureCelsius(uint rawTemp)
+        {
+            if (rawTemp == 0) return null;
+            if (rawTemp <= 150) return rawTemp;
+            if (rawTemp is >= 250 and <= 425) return rawTemp - 273.15;
+            if (rawTemp is >= 2500 and <= 4250) return (rawTemp / 10.0) - 273.15;
+            return null;
+        }
+
+        internal static double? ParseEsifPowerWatts(uint rawPower)
+        {
+            if (rawPower == 0) return null;
+            if (rawPower <= 500) return rawPower;
+            if (rawPower <= 500000) return rawPower / 1000.0;
+            return null;
+        }
+
+        private static string FormatWholeOrOneDecimal(double value, string suffix) =>
+            Math.Abs(value % 1.0) < 0.05 ? $"{value:F0}{suffix}" : $"{value:F1}{suffix}";
+
+        private static void AppendCpuThermalAndPowerTelemetry(StringBuilder sb)
+        {
+            double? esifTempC = null;
+            double? esifZeroPowerW = null;
+            double? esifMaxPowerW = null;
+
+            // 1. Prefer Intel Dynamic Tuning (EsifDeviceInformation) when available (requires Admin on Windows)
+            try
+            {
+                using var esifSearcher = new ManagementObjectSearcher(@"root\WMI", "SELECT InstanceName, Temperature, Power FROM EsifDeviceInformation");
+                using var esifColl = esifSearcher.Get();
+                foreach (ManagementObject obj in esifColl)
+                {
+                    using (obj)
+                    {
+                        string instanceName = obj["InstanceName"]?.ToString() ?? string.Empty;
+                        bool isPrimaryDomain = instanceName.EndsWith("_0", StringComparison.OrdinalIgnoreCase);
+
+                        // Domain _0 is the primary processor package thermal sensor; secondary domains (_4/_5/_6) may hold fixed placeholder values
+                        if (isPrimaryDomain && !esifTempC.HasValue && obj["Temperature"] != null &&
+                            uint.TryParse(obj["Temperature"]?.ToString(), out uint rawEsifTemp))
+                        {
+                            esifTempC = ParseEsifTemperatureCelsius(rawEsifTemp);
+                        }
+
+                        if (obj["Power"] != null && uint.TryParse(obj["Power"]?.ToString(), out uint rawEsifPower))
+                        {
+                            double? watts = ParseEsifPowerWatts(rawEsifPower);
+                            if (watts.HasValue)
+                            {
+                                if (isPrimaryDomain && !esifZeroPowerW.HasValue)
+                                {
+                                    esifZeroPowerW = watts.Value;
+                                }
+                                else if (!esifMaxPowerW.HasValue || watts.Value > esifMaxPowerW.Value)
+                                {
+                                    esifMaxPowerW = watts.Value;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            double? cpuPowerW = esifZeroPowerW ?? esifMaxPowerW;
+
+            if (esifTempC.HasValue)
+            {
+                sb.AppendLine($"CPU Temperature: {FormatWholeOrOneDecimal(esifTempC.Value, "°C")}");
             }
 
-            sb.Append(_cachedCpuStaticInfo);
-            return sb.ToString().TrimEnd();
+            if (cpuPowerW.HasValue)
+            {
+                sb.AppendLine($"CPU Power: {FormatWholeOrOneDecimal(cpuPowerW.Value, " W")}");
+            }
+
+            if (esifTempC.HasValue)
+            {
+                return;
+            }
+
+            // 2. Fallback to ACPI Thermal Zone (for AMD, Qualcomm, or Intel systems without Dynamic Tuning)
+            bool thermalReported = false;
+            try
+            {
+                using var thermalSearcher = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentTemperature, CriticalTripPoint FROM MSAcpi_ThermalZoneTemperature");
+                using var thermalColl = thermalSearcher.Get();
+                foreach (ManagementObject obj in thermalColl)
+                {
+                    using (obj)
+                    {
+                        if (obj["CurrentTemperature"] != null && uint.TryParse(obj["CurrentTemperature"]?.ToString(), out uint rawTemp))
+                        {
+                            double tempC = (rawTemp / 10.0) - 273.15;
+                            if (tempC is > 0 and < 150)
+                            {
+                                string tripStr = string.Empty;
+                                if (obj["CriticalTripPoint"] != null && uint.TryParse(obj["CriticalTripPoint"]?.ToString(), out uint rawTrip))
+                                {
+                                    double tripC = (rawTrip / 10.0) - 273.15;
+                                    if (tripC is > 0 and < 150) tripStr = $" (Critical Limit: {tripC:F0}°C)";
+                                }
+                                sb.AppendLine($"CPU Thermal Zone: {tempC:F1}°C{tripStr}");
+                                thermalReported = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (!thermalReported && !ElevationHelper.IsRunningAsAdmin())
+            {
+                sb.AppendLine("CPU Temperature: Available when running as Administrator");
+            }
         }
 
         #endregion
@@ -629,6 +829,10 @@ namespace ResourceAnalyzer.Services
             // Static RAM Hardware Specs (Speed, Slots, Individual Modules)
             if (_cachedRamStaticInfo == null)
             {
+                lock (_ramStaticLock)
+                {
+                    if (_cachedRamStaticInfo == null)
+                    {
                 var staticSb = new StringBuilder();
                 try
                 {
@@ -756,6 +960,8 @@ namespace ResourceAnalyzer.Services
                 catch { }
 
                 _cachedRamStaticInfo = staticSb.ToString();
+                    }
+                }
             }
 
             sb.Append(_cachedRamStaticInfo);
@@ -775,7 +981,7 @@ namespace ResourceAnalyzer.Services
             public bool IsInternal { get; set; } = true;
             public long HardwareSizeBytes { get; set; }
             public string PartitionStyle { get; set; } = "Standard Partition";
-            public string HealthStatus { get; set; } = "Healthy (SMART Status OK)";
+            public string HealthStatus { get; set; } = "Healthy (OK)";
         }
 
         private static readonly Dictionary<int, PhysicalDiskMetadata> _diskMetadataCache = new();
@@ -857,7 +1063,7 @@ namespace ResourceAnalyzer.Services
                         }
                         else
                         {
-                            healthStr = "Healthy (SMART Status OK)";
+                            healthStr = "Healthy (OK)";
                         }
 
                         string liveStyle = QueryLivePartitionStyle(idx);
@@ -1044,7 +1250,7 @@ namespace ResourceAnalyzer.Services
                 }
                 else
                 {
-                    healthStr = "Healthy (SMART Status OK)";
+                    healthStr = "Healthy (OK)";
                     if (diskProp.HasValue && diskProp.Value.BusType == 17)
                     {
                         busTypeStr = "NVMe (PCIe)";
@@ -1156,7 +1362,7 @@ namespace ResourceAnalyzer.Services
             sb.AppendLine($"Media Type: {diskMeta.MediaType}");
             if (!string.IsNullOrEmpty(diskMeta.BusType))
                 sb.AppendLine($"Bus Type: {diskMeta.BusType}");
-            sb.AppendLine($"Health Status: {diskMeta.HealthStatus}");
+            sb.AppendLine($"Status: {diskMeta.HealthStatus}");
             if (!string.IsNullOrEmpty(diskMeta.PartitionStyle))
                 sb.AppendLine($"Partition Style: {diskMeta.PartitionStyle}");
 
@@ -1181,6 +1387,10 @@ namespace ResourceAnalyzer.Services
                     sb.AppendLine("TRIM Support: Enabled (Optimal SSD Maintenance)");
                 }
             }
+
+            bool isAdmin = ElevationHelper.IsRunningAsAdmin();
+            var diskHealth = targetDiskNum >= 0 ? NativeMethods.QueryDiskHealthTelemetry(targetDiskNum, isAdmin) : null;
+            AppendDiskHealthTelemetryLines(sb, diskHealth, diskMeta.IsInternal && diskMeta.MediaType.Contains("SSD", StringComparison.OrdinalIgnoreCase), isAdmin);
 
             var volumes = new List<DriveInfo>();
             try
@@ -1265,6 +1475,79 @@ namespace ResourceAnalyzer.Services
             }
 
             return sb.ToString().TrimEnd();
+        }
+
+        internal static void AppendDiskHealthTelemetryLines(
+            StringBuilder sb,
+            NativeMethods.DiskHealthTelemetry? telemetry,
+            bool isInternalSsd,
+            bool isAdmin)
+        {
+            if (telemetry.HasValue)
+            {
+                var t = telemetry.Value;
+                if (!string.IsNullOrWhiteSpace(t.FirmwareVersion))
+                {
+                    sb.AppendLine($"Firmware Version: {t.FirmwareVersion}");
+                }
+                if (!string.IsNullOrWhiteSpace(t.SerialNumber))
+                {
+                    sb.AppendLine($"Drive Serial Number: {t.SerialNumber}");
+                }
+
+                if (t.HasNvmeTelemetry)
+                {
+                    if (t.HealthRemainingPercent.HasValue)
+                    {
+                        string condition = t.CriticalWarning != 0
+                            ? "Warning Reported by Drive"
+                            : t.HealthRemainingPercent.Value switch
+                            {
+                                >= 80 => "Healthy",
+                                >= 50 => "Fair",
+                                >= 20 => "Degraded",
+                                _ => "Critical, Replacement Recommended"
+                            };
+                        sb.AppendLine($"SSD Health: {t.HealthRemainingPercent.Value}% Remaining ({condition}, {t.PercentageUsed}% Used)");
+                    }
+
+                    sb.AppendLine($"Available Spare: {t.AvailableSparePercent}% (Threshold: {t.AvailableSpareThresholdPercent}%)");
+
+                    if (t.TemperatureCelsius.HasValue)
+                    {
+                        sb.AppendLine($"Drive Temperature: {t.TemperatureCelsius.Value}°C");
+                    }
+
+                    if (t.ExtraTemperatureSensorsCelsius != null && t.ExtraTemperatureSensorsCelsius.Length > 0)
+                    {
+                        string sensors = string.Join(", ", t.ExtraTemperatureSensorsCelsius.Select(s => $"{s}°C"));
+                        sb.AppendLine($"Additional Temp Sensors: {sensors}");
+                    }
+
+                    sb.AppendLine($"Overheat Time: Warning {t.WarningTempMinutes:N0} min, Critical {t.CriticalTempMinutes:N0} min");
+                    sb.AppendLine($"Total Host Writes: {FormatHelper.FormatBytes(t.HostWrittenBytes)}");
+                    sb.AppendLine($"Total Host Reads: {FormatHelper.FormatBytes(t.HostReadBytes)}");
+
+                    ulong busyHours = t.ControllerBusyMinutes / 60;
+                    sb.AppendLine($"Power-On Time: {t.PowerOnHours:N0} hours (Power Cycles: {t.PowerCycles:N0})");
+                    sb.AppendLine($"Controller Busy Time: {busyHours:N0} hours ({t.ControllerBusyMinutes:N0} min)");
+                    sb.AppendLine($"Media Errors: {t.MediaErrors:N0}");
+                    sb.AppendLine($"Error Log Entries: {t.ErrorInfoLogEntries:N0}");
+                    sb.AppendLine($"Unsafe Shutdowns: {t.UnsafeShutdowns:N0}");
+                    return;
+                }
+
+                if (t.TemperatureCelsius.HasValue)
+                {
+                    sb.AppendLine($"Drive Temperature: {t.TemperatureCelsius.Value}°C");
+                    return;
+                }
+            }
+
+            if (isInternalSsd && !isAdmin)
+            {
+                sb.AppendLine("SSD Wear & Temperature: Available when running as Administrator");
+            }
         }
 
         #endregion
@@ -1939,7 +2222,14 @@ namespace ResourceAnalyzer.Services
             if (string.IsNullOrWhiteSpace(xmlContent)) return (0, 0, 0, string.Empty, string.Empty);
             try
             {
-                var doc = System.Xml.Linq.XDocument.Parse(xmlContent);
+                var settings = new System.Xml.XmlReaderSettings
+                {
+                    DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                    XmlResolver = null
+                };
+                using var sr = new StringReader(xmlContent);
+                using var reader = System.Xml.XmlReader.Create(sr, settings);
+                var doc = System.Xml.Linq.XDocument.Load(reader);
                 var ns = doc.Root?.Name.Namespace ?? System.Xml.Linq.XNamespace.None;
                 var b = doc.Root?.Element(ns + "Batteries")?.Element(ns + "Battery");
                 if (b != null)
@@ -1980,7 +2270,7 @@ namespace ResourceAnalyzer.Services
                 {
                     var psi = new ProcessStartInfo
                     {
-                        FileName = "powercfg.exe",
+                        FileName = Path.Combine(Environment.SystemDirectory, "powercfg.exe"),
                         Arguments = $"/batteryreport /xml /output \"{tempFile}\"",
                         CreateNoWindow = true,
                         UseShellExecute = false,

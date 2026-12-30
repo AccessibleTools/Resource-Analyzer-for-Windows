@@ -28,22 +28,12 @@ namespace ResourceAnalyzer
 
             DispatcherUnhandledException += (s, args) =>
             {
-                try
-                {
-                    string logPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ResourceAnalyzer_crash.log");
-                    System.IO.File.AppendAllText(logPath, $"[{DateTime.Now}] Dispatcher Exception: {args.Exception}\n");
-                }
-                catch { }
+                WriteCrashLog("Dispatcher Exception", args.Exception);
             };
 
             AppDomain.CurrentDomain.UnhandledException += (s, args) =>
             {
-                try
-                {
-                    string logPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ResourceAnalyzer_crash.log");
-                    System.IO.File.AppendAllText(logPath, $"[{DateTime.Now}] AppDomain Exception: {args.ExceptionObject}\n");
-                }
-                catch { }
+                WriteCrashLog("AppDomain Exception", args.ExceptionObject);
             };
 
             bool isNewInstance = false;
@@ -184,6 +174,16 @@ namespace ResourceAnalyzer
             _mutex?.Dispose();
             base.OnExit(e);
             Environment.Exit(0);
+        }
+
+        private static void WriteCrashLog(string kind, object? error)
+        {
+            try
+            {
+                string logPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ResourceAnalyzer_crash.log");
+                System.IO.File.AppendAllText(logPath, $"[{DateTime.Now}] {kind}: {error}\n");
+            }
+            catch { }
         }
     }
 }

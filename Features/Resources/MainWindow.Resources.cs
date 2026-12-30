@@ -162,7 +162,7 @@ namespace ResourceAnalyzer
             ShowSelectedResourceDetail();
         }
 
-        private void ShowSelectedResourceDetail()
+        private async void ShowSelectedResourceDetail()
         {
             if (_isOpeningResourceDetail) return;
             _isOpeningResourceDetail = true;
@@ -174,8 +174,39 @@ namespace ResourceAnalyzer
                     string initialDetails = !string.IsNullOrWhiteSpace(item.Details)
                         ? item.Details
                         : item.Summary;
+                    bool preloadedFresh = false;
 
-                    var dlg = new ResourceDetailDialog(item.Name, initialDetails, _hardwareDetailService, _speechService, item.Id, _settingsService.CurrentSettings.RefreshIntervalSeconds)
+                    if (_hardwareDetailService != null && !string.IsNullOrEmpty(item.Id))
+                    {
+                        try
+                        {
+                            var fetchTask = _hardwareDetailService.GetHardwareDetailsAsync(item.Id);
+                            var finishedTask = await Task.WhenAny(fetchTask, Task.Delay(150));
+                            if (finishedTask == fetchTask)
+                            {
+                                string fetched = await fetchTask;
+                                if (!string.IsNullOrWhiteSpace(fetched))
+                                {
+                                    initialDetails = fetched;
+                                    preloadedFresh = true;
+                                }
+                            }
+                            else if (string.IsNullOrWhiteSpace(item.Details))
+                            {
+                                initialDetails = $"{item.Summary}\nLoading hardware details...";
+                            }
+                        }
+                        catch { }
+                    }
+
+                    var dlg = new ResourceDetailDialog(
+                        item.Name,
+                        initialDetails,
+                        _hardwareDetailService,
+                        _speechService,
+                        item.Id,
+                        _settingsService.CurrentSettings.RefreshIntervalSeconds,
+                        skipInitialLoadFetch: preloadedFresh)
                     {
                         Owner = this
                     };

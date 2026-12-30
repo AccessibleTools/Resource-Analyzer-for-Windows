@@ -41,24 +41,33 @@ namespace ResourceAnalyzer.Services
 
                 try
                 {
-                    var profiles = NetworkInformation.GetConnectionProfiles();
-                    if (profiles != null)
+                    var profiles = NetworkInformation.GetConnectionProfiles()?.ToList();
+                    if (profiles != null && profiles.Count > 0)
                     {
-                        foreach (var prof in profiles)
+                        var profileTasks = profiles.Select(async prof =>
                         {
+                            long r = 0, s = 0;
                             try
                             {
-                                var usageList = await prof.GetNetworkUsageAsync(startOfDay, now, DataUsageGranularity.Total, states);
+                                var usageList = await prof.GetNetworkUsageAsync(startOfDay, now, DataUsageGranularity.Total, states).AsTask().ConfigureAwait(false);
                                 if (usageList != null)
                                 {
                                     foreach (var u in usageList)
                                     {
-                                        totalReceived += (long)u.BytesReceived;
-                                        totalSent += (long)u.BytesSent;
+                                        r += (long)u.BytesReceived;
+                                        s += (long)u.BytesSent;
                                     }
                                 }
                             }
                             catch { }
+                            return (r, s);
+                        });
+
+                        var results = await Task.WhenAll(profileTasks).ConfigureAwait(false);
+                        foreach (var (r, s) in results)
+                        {
+                            totalReceived += r;
+                            totalSent += s;
                         }
                     }
                 }
@@ -148,43 +157,56 @@ namespace ResourceAnalyzer.Services
                 long grandTotalReceived = 0;
                 long grandTotalSent = 0;
 
-                foreach (var prof in profilesToQuery)
+                if (profilesToQuery.Count > 0)
                 {
-                    try
+                    var profileTasks = profilesToQuery.Select(async prof =>
                     {
-                        // Query per-app usage
-                        var usageList = await prof.GetAttributedNetworkUsageAsync(startTime, now, states);
-                        if (usageList != null)
+                        var entries = new List<(string CleanName, long BytesIn, long BytesOut, string AttributionId)>();
+                        try
                         {
-                            foreach (var u in usageList)
+                            var usageList = await prof.GetAttributedNetworkUsageAsync(startTime, now, states).AsTask().ConfigureAwait(false);
+                            if (usageList != null)
                             {
-                                long bytesIn = (long)u.BytesReceived;
-                                long bytesOut = (long)u.BytesSent;
-                                if (bytesIn == 0 && bytesOut == 0) continue;
-
-                                string cleanName = !string.IsNullOrWhiteSpace(u.AttributionName)
-                                    ? u.AttributionName.Trim()
-                                    : AppDataUsageItem.CleanAppName(u.AttributionId);
-
-                                if (appMap.TryGetValue(cleanName, out var existing))
+                                foreach (var u in usageList)
                                 {
-                                    appMap[cleanName] = (existing.In + bytesIn, existing.Out + bytesOut, existing.Raw);
-                                }
-                                else
-                                {
-                                    appMap[cleanName] = (bytesIn, bytesOut, u.AttributionId);
-                                }
+                                    long bytesIn = (long)u.BytesReceived;
+                                    long bytesOut = (long)u.BytesSent;
+                                    if (bytesIn == 0 && bytesOut == 0) continue;
 
-                                grandTotalReceived += bytesIn;
-                                grandTotalSent += bytesOut;
+                                    string cleanName = !string.IsNullOrWhiteSpace(u.AttributionName)
+                                        ? u.AttributionName.Trim()
+                                        : AppDataUsageItem.CleanAppName(u.AttributionId);
+
+                                    entries.Add((cleanName, bytesIn, bytesOut, u.AttributionId));
+                                }
                             }
                         }
+                        catch { }
+                        return entries;
+                    });
+
+                    var profileResults = await Task.WhenAll(profileTasks).ConfigureAwait(false);
+                    foreach (var entries in profileResults)
+                    {
+                        foreach (var entry in entries)
+                        {
+                            if (appMap.TryGetValue(entry.CleanName, out var existing))
+                            {
+                                appMap[entry.CleanName] = (existing.In + entry.BytesIn, existing.Out + entry.BytesOut, existing.Raw);
+                            }
+                            else
+                            {
+                                appMap[entry.CleanName] = (entry.BytesIn, entry.BytesOut, entry.AttributionId);
+                            }
+
+                            grandTotalReceived += entry.BytesIn;
+                            grandTotalSent += entry.BytesOut;
+                        }
                     }
-                    catch { }
                 }
 
                 long grandTotal = grandTotalReceived + grandTotalSent;
-                var list = appMap.Select(kvp =>
+                var list = appMap.AsParallel().Select(kvp =>
                 {
                     long total = kvp.Value.In + kvp.Value.Out;
                     double pct = grandTotal > 0 ? (double)total * 100.0 / grandTotal : 0;
